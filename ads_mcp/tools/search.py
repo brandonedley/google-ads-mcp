@@ -12,13 +12,74 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tools for exposing the API Search method to the MCP server."""
+"""Tools for exposing the API Search method and field discovery to the MCP server."""
 
+import json
 from typing import Any, Dict, List
 from ads_mcp.coordinator import mcp
 import ads_mcp.utils as utils
 
 
+# ---------------------------------------------------------------------------
+# Lazy-loaded GAQL reference (loaded once on first lookup call, not at startup)
+# ---------------------------------------------------------------------------
+_gaql_data: List[Dict] | None = None
+
+
+def _load_gaql_data() -> List[Dict]:
+    """Load and cache the GAQL resources reference on first use."""
+    global _gaql_data
+    if _gaql_data is None:
+        try:
+            with open(utils.get_gaql_resources_filepath(), "r") as f:
+                _gaql_data = json.load(f)
+        except FileNotFoundError:
+            utils.logger.error("gaql_resources.json not found.")
+            _gaql_data = []
+    return _gaql_data
+
+
+# ---------------------------------------------------------------------------
+# Tool 1: list_resources — lightweight discovery (returns ~178 names)
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def list_resources() -> List[str]:
+    """Returns all available Google Ads GAQL resource names.
+
+    Call this first to discover which resources exist before querying.
+    Then call get_resource_fields(resource) to see selectable/filterable/sortable fields.
+    """
+    data = _load_gaql_data()
+    return [entry["resource"] for entry in data]
+
+
+# ---------------------------------------------------------------------------
+# Tool 2: get_resource_fields — on-demand field lookup for one resource
+# ---------------------------------------------------------------------------
+@mcp.tool()
+def get_resource_fields(resource: str) -> Dict[str, Any]:
+    """Returns selectable, filterable, and sortable fields for a specific Google Ads resource.
+
+    Args:
+        resource: The resource name (e.g. 'campaign', 'ad_group', 'ad_group_ad').
+                  Use list_resources() to see all available resource names.
+
+    Returns a dict with keys: resource, selectable, filterable, sortable.
+    Fields are fully qualified (e.g. 'campaign.name', 'metrics.clicks').
+    Use selectable fields in the 'fields' param of search().
+    Use filterable fields in 'conditions'.
+    Use sortable fields in 'orderings'.
+    """
+    data = _load_gaql_data()
+    for entry in data:
+        if entry["resource"] == resource:
+            return entry
+    return {"error": f"Resource '{resource}' not found. Use list_resources() to see valid names."}
+
+
+# ---------------------------------------------------------------------------
+# Tool 3: search — the actual GAQL query executor (description is now tiny)
+# ---------------------------------------------------------------------------
 def search(
     customer_id: str,
     fields: List[str],
@@ -68,59 +129,38 @@ def search(
     return final_output
 
 
-def _search_tool_description() -> str:
-    """Returns the description for the `search` tool."""
-    # Add a warning that will be part of the description
-    file_content = (
-        "WARNING: The table of selectable fields is missing. "
-        "Tool may not function correctly."
-    )
+_SEARCH_DESCRIPTION = """Fetches data from the Google Ads API using GAQL (Google Ads Query Language).
 
-    try:
-        with open(utils.get_gaql_resources_filepath(), "r") as file:
-            file_content = file.read()
-    except FileNotFoundError:
-        utils.logger.error("The specified file was not found.")
+IMPORTANT: Before calling search(), use get_resource_fields(resource) to discover valid field names.
 
-    return f"""
-{search.__doc__}
+### Workflow
+1. Call list_resources() to find the resource name
+2. Call get_resource_fields(resource) to get selectable/filterable/sortable fields
+3. Call search() with the correct fields
 
 ### Hints
-    Language Grammar can be found at https://developers.google.com/google-ads/api/docs/query/grammar
-    All resources and descriptions are found at https://developers.google.com/google-ads/api/fields/v21/overview
+- Grammar: https://developers.google.com/google-ads/api/docs/query/grammar
+- Resources: https://developers.google.com/google-ads/api/fields/v21/overview
+- For Conversion issues try: offline_conversion_upload_conversion_action_summary
 
-    For Conversion issues try looking in offline_conversion_upload_conversion_action_summary
+### customer_id
+- Must be a string of numbers without punctuation
+- If presented as 123-456-7890, remove hyphens: 1234567890
 
-### Hint for customer_id
-    should be a string of numbers without punctuation
-    if presented in the form 123-456-7890 remove the hyphens and use 1234567890
+### Dates
+- Format: YYYY-MM-DD (must include dashes)
+- Date literals from the Grammar must NEVER be used
+- Date ranges must be finite with start and end date
 
-### Hints for Dates
-    All dates should be in the form YYYY-MM-DD and must include the dashes (-)
-    Date literals from the Grammar must NEVER be used
-    Date ranges should be finite and must include a start and end date
+### Limits
+- Requests to change_event must specify LIMIT <= 10000
 
-### Hints for limits
-    Requests to resource change_event must specify a LIMIT of less than or equal to 10000
-
-### Hints for conversions questions
-    https://developers.google.com/google-ads/api/docs/conversions/upload-summaries 
-
-
-### Hints for all fields
-    What follows is a table of resources and their selectable fields (fields), filterable fields (used in the condition) and sortable fields (use in the ordering)
-    Fields are comma separated, the whole field must be used, wildcards and partial fields are not allowed
-    All fields must come from this table and be prefixed with the resource being searched
-    {file_content}
+### Conversions
+- https://developers.google.com/google-ads/api/docs/conversions/upload-summaries
 """
 
-
-# The `search` tool requires a more complex description that's generated at
-# runtime. Uses the `add_tool` method instead of an annnotation since `add_tool`
-# provides the flexibility needed to generate the description while also
-# including the `search` method's docstring.
 mcp.add_tool(
     search,
     title="Fetches data from the Google Ads API using the search method",
-    description=_search_tool_description(),
+    description=_SEARCH_DESCRIPTION,
 )
